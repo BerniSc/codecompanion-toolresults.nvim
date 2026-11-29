@@ -14,10 +14,13 @@ T["provider selection"]["selects HTTP provider by adapter type"] = function()
   MiniTest.expect.equality(err, nil)
 end
 
-T["provider selection"]["keeps ACP disabled until its shared rendering integration is ready"] = function()
+T["provider selection"]["selects ACP provider by adapter type"] = function()
   local provider, err = providers.for_chat({ adapter = { type = "acp" } })
-  MiniTest.expect.equality(provider, nil)
-  MiniTest.expect.equality(err, "Unsupported CodeCompanion adapter type: acp")
+  MiniTest.expect.no_equality(provider, nil)
+  ---@diagnostic disable-next-line: need-check-nil
+  MiniTest.expect.equality(provider.id, "acp")
+  MiniTest.expect.equality(provider.can_clear_results, false)
+  MiniTest.expect.equality(err, nil)
 end
 
 T["provider selection"]["returns a useful error for unsupported or absent type"] = function()

@@ -59,6 +59,10 @@ T["build_winbar"]["escapes percent signs in mappings"] = function()
     "%=K Tool call   r Clear result   <Tab> Next   <S-Tab> Previous   g%%T Return   q Close   <Esc> Close%=")
 end
 
+T["build_winbar"]["omits clear action for providers without clear capability"] = function()
+  MiniTest.expect.equality(display._build_winbar(defaults, "result", false):find("Clear result", 1, true), nil)
+end
+
 T["build_winbar"]["omits disabled clear mapping"] = function()
   local opts = vim.deepcopy(defaults)
   opts.keymaps.float.clear_result = false
@@ -225,6 +229,64 @@ T["managed float state"]["defaults to result view before user changes it"] = fun
 
   MiniTest.expect.equality(title, "Tool Result: grep_search [1/1] (estimate unavailable)")
   MiniTest.expect.equality(state.view, "result")
+end
+
+T["managed float state"]["renders ACP call view using the provider-native renderer contract"] = function()
+  local state, reference = float_state("result", "acp-call")
+  reference.name = "read"
+  reference.provider = "acp"
+  state.chat = { tool_calls = { acp = {} } }
+  state.float = nil
+  local displayed
+  local adapter = {
+    id = "acp",
+    can_clear_results = false,
+    find_call = function(_, call_id)
+      MiniTest.expect.equality(call_id, "acp-call")
+      return { toolCallId = call_id, title = "Read README", kind = "read", rawInput = { path = "README.md" } }
+    end,
+    find_result = function() return nil end,
+  }
+  local opts = vim.deepcopy(defaults)
+  opts.run_command_language = false
+  with_stubbed_keymaps(function()
+    display.show(state, reference, 1, opts, adapter, {
+      create_float = function(lines)
+        displayed = lines
+        return 2, 3
+      end,
+    }, function() end, {}, "call")
+  end)
+  MiniTest.expect.equality(displayed[1], "Tool: read")
+  MiniTest.expect.equality(displayed[2], "Input:")
+  MiniTest.expect.equality(table.concat(displayed, "\n"):find('"path": "README.md"', 1, true) ~= nil, true)
+  -- Metadata like Title and Kind are no longer shown in the minimal call view
+end
+
+T["managed float state"]["shows active ACP status instead of treating it as a missing call"] = function()
+  local state, reference = float_state("result", "acp-call")
+  reference.name = "read"
+  reference.provider = "acp"
+  reference.outcome = "active"
+  reference.provider_status = "in_progress"
+  state.chat = { tool_calls = { acp = {} } }
+  state.float = nil
+  local displayed
+  local adapter = {
+    id = "acp",
+    can_clear_results = false,
+    find_result = function() return nil end,
+  }
+  local opts = vim.deepcopy(defaults)
+  with_stubbed_keymaps(function()
+    display.show(state, reference, 1, opts, adapter, {
+      create_float = function(lines)
+        displayed = lines
+        return 2, 3
+      end,
+    }, function() end, {})
+  end)
+  MiniTest.expect.equality(displayed, { "Tool call is in_progress. Result is not available yet." })
 end
 
 T["managed float state"]["does not clear result while call view is active"] = function()
