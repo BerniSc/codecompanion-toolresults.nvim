@@ -175,27 +175,16 @@ end
 ---@param old_path? string Override old-file header (for new files).
 ---@return string[] Patch lines, or empty list when there is no change.
 local function argument_patch(filepath, old_text, new_text, old_path)
-  if old_text ~= "" and old_text:sub(-1) ~= "\n" then
-    old_text = old_text .. "\n"
-  end
-  if new_text ~= "" and new_text:sub(-1) ~= "\n" then
-    new_text = new_text .. "\n"
-  end
-
-  local diff = vim.text.diff(old_text, new_text, { result_type = "unified", ctxlen = 3 })
-  if type(diff) ~= "string" or diff == "" then
+  local patch = common.unified_patch(
+    old_text,
+    new_text,
+    old_path or common.diff_path(filepath, "a"),
+    common.diff_path(filepath, "b")
+  )
+  if #patch == 0 then
     return {}
   end
-
-  local a_path = old_path or (filepath:sub(1, 1) == "/" and ("a" .. filepath) or ("a/" .. filepath))
-  local b_path = filepath:sub(1, 1) == "/" and ("b" .. filepath) or ("b/" .. filepath)
-  local patch_lines = { "--- " .. a_path, "+++ " .. b_path }
-  local diff_lines = split_lines(diff)
-  if diff_lines[#diff_lines] == "" then
-    table.remove(diff_lines)
-  end
-  vim.list_extend(patch_lines, diff_lines)
-  return split_lines(format_codeblock(table.concat(patch_lines, "\n"), "diff"))
+  return split_lines(format_codeblock(table.concat(patch, "\n"), "diff"))
 end
 
 ---Render `edit_file` summary and an argument-derived replacement patch.
@@ -261,42 +250,22 @@ local function render_insert_edit_into_file(reference, content, opts, context)
   end
 
   local filepath = type(arguments.filepath) == "string" and arguments.filepath or "file"
-  local old_path = filepath:sub(1, 1) == "/" and ("a" .. filepath) or ("a/" .. filepath)
-  local new_path = filepath:sub(1, 1) == "/" and ("b" .. filepath) or ("b/" .. filepath)
-  local patches = {}
+  local old_path = common.diff_path(filepath, "a")
+  local new_path = common.diff_path(filepath, "b")
+  local patch_lines = {}
   for _, edit in ipairs(edits) do
     if type(edit) == "table" and type(edit.oldText) == "string" and type(edit.newText) == "string" then
       -- Tool arguments contain changed snippets, not full file contents; label each snippet patch accordingly.
-      local old_text = edit.oldText
-      local new_text = edit.newText
-      if old_text ~= "" and old_text:sub(-1) ~= "\n" then
-        old_text = old_text .. "\n"
-      end
-      if new_text ~= "" and new_text:sub(-1) ~= "\n" then
-        new_text = new_text .. "\n"
-      end
-      local diff = vim.text.diff(old_text, new_text, { result_type = "unified", ctxlen = 3 })
-      if diff ~= "" then
-        patches[#patches + 1] = diff
-      end
+      -- Each snippet gets its own header pair, and the shared helper skips identical snippets.
+      local snippet = common.unified_patch(edit.oldText, edit.newText, old_path, new_path)
+      vim.list_extend(patch_lines, snippet)
     end
   end
 
-  if #patches == 0 then
+  if #patch_lines == 0 then
     return lines
   end
 
-  local patch_lines = {}
-  for _, patch in ipairs(patches) do
-    patch_lines[#patch_lines + 1] = "--- " .. old_path
-    patch_lines[#patch_lines + 1] = "+++ " .. new_path
-    -- vim.diff supplies hunk ranges and +/-/context lines. Keep those, with file headers above.
-    local diff_lines = split_lines(patch)
-    if diff_lines[#diff_lines] == "" then
-      table.remove(diff_lines)
-    end
-    vim.list_extend(patch_lines, diff_lines)
-  end
   lines[#lines + 1] = ""
   vim.list_extend(lines, split_lines(format_codeblock(table.concat(patch_lines, "\n"), "diff")))
   return lines
