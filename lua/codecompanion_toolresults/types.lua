@@ -28,9 +28,10 @@
 ---@field message_index integer? Current message index; not stable across context management.
 ---@field line integer? Current rendered chat-buffer line; presentation state only.
 ---@field status CodeCompanionToolresults.Status Distinguishes available results from invalidated rejection/cancellation results.
----@field provider_status? string Native provider state such as ACP "pending" or "in_progress".
+---@field provider_status? string Native provider state such as ACP `pending` or `in_progress`.
 ---@field outcome? CodeCompanionToolresults.ToolOutcome Provider-classified overview state.
----@field provider? string Provider identifier.
+---@field provider? string Provider identifier; references may be rendered by detached helper functions.
+
 
 ---@class CodeCompanionToolresults.ToolResult
 ---@field call_id string Stable CodeCompanion tool-call identifier.
@@ -47,6 +48,19 @@
 ---@field name string? Tool name.
 ---@field arguments any Current CodeCompanion call arguments, returned transiently.
 
+---@class CodeCompanionToolresults.AcpContentBlock
+---Native typed ACP result block. Fields are optional because block shape depends on `type`.
+---@field type? string Native ACP block kind.
+---@field text? string Text block payload.
+---@field resource? table Embedded resource description or text.
+---@field uri? string Resource URI.
+---@field name? string Resource name.
+---@field description? string Resource description.
+---@field path? string Diff path.
+---@field oldText? string Diff source text.
+---@field newText? string Diff replacement text.
+---@field mimeType? string Media MIME type.
+
 ---@class CodeCompanionToolresults.AcpToolCall
 ---@field toolCallId string Native ACP call identity.
 ---@field status? string Native ACP lifecycle state.
@@ -54,7 +68,7 @@
 ---@field title? string Provider-supplied call title.
 ---@field rawInput? any Current native call input, returned transiently.
 ---@field rawOutput? any Current native output, returned transiently.
----@field content? table[] Current typed ACP content blocks, returned transiently.
+---@field content? CodeCompanionToolresults.AcpContentBlock[] Current typed ACP content blocks, returned transiently.
 ---@field locations? table[] Current native locations, returned transiently.
 
 -- TODO: Give other ad-hoc test dependency tables similarly focused types when their contracts need clarification.
@@ -72,8 +86,9 @@
 ---@field notify fun(message: string, level: integer)? Override vim.notify for clear-workflow feedback.
 
 ---@class CodeCompanionToolresults.RendererContext
----@field remove_run_command_prefix fun(content: string, command: string): string Strip the duplicated "command" line CodeCompanion prepends to run_command output.
----@field normalize_result fun(content: any): string, table Clean tool result content for display; the table holds metadata such as "truncation_notice".
+---@field remove_run_command_prefix? fun(content: string, command: string): string Strip the duplicated "command" line CodeCompanion prepends to run_command output.
+---@field normalize_result? fun(content: any): string, { truncation_notice?: string } Clean HTTP result content; second return value holds metadata, currently a `truncation_notice` when present.
+
 ---@field find_tool_call? fun(call_id: string): CodeCompanionToolresults.ToolCall? Resolve current tool-call arguments by call ID.
 
 ---@alias CodeCompanionToolresults.Renderer fun(reference: CodeCompanionToolresults.ToolReference, content: string, opts: table, context: CodeCompanionToolresults.RendererContext): string[]
@@ -205,7 +220,8 @@
 ---@field find_call fun(chat: CodeCompanionToolresults.CodeCompanionChat, call_id: string): CodeCompanionToolresults.ToolCall|CodeCompanionToolresults.AcpToolCall|nil
 ---@field find_result fun(chat: CodeCompanionToolresults.CodeCompanionChat, call_id: string): CodeCompanionToolresults.ToolResult|CodeCompanionToolresults.AcpToolCall|nil
 ---@field overview_items fun(chat: CodeCompanionToolresults.CodeCompanionChat, summarise: CodeCompanionToolresults.OverviewSummariser): CodeCompanionToolresults.OverviewItem[]
----@field prepare_tool_result_clear? fun(chat: CodeCompanionToolresults.CodeCompanionChat, call_id: string): CodeCompanionToolresults.ToolResultClearOperation?, string?
+---@field can_clear_results? boolean Whether this provider supports clearing results.
+---@field prepare_tool_result_clear? fun(chat: CodeCompanionToolresults.CodeCompanionChat, call_id: string): CodeCompanionToolresults.ToolResultClearOperation?, string? Prepare a validated clear operation against the live chat.
 ---@field remove_run_command_prefix? fun(content: string, command: string): string
 ---@field normalize_result? fun(content: any): string, table
 ---@field diagnostic_snapshot? fun(chat: CodeCompanionToolresults.CodeCompanionChat): table
@@ -214,7 +230,7 @@
 ---@field bufnr integer
 ---@field chat CodeCompanionToolresults.CodeCompanionChat CodeCompanion chat instance.
 ---@field provider CodeCompanionToolresults.Provider Selected provider adapter for current chat.
----@field provider_id string Provider identifier.
+---@field refresh_provider? fun() Re-check the live chat adapter and replace provider state if needed.
 ---@field references CodeCompanionToolresults.ToolReference[] Lightweight tool references.
 ---@field tools table<string, CodeCompanionToolresults.ToolReference> References indexed by call_id.
 ---@field float CodeCompanionToolresults.FloatState?

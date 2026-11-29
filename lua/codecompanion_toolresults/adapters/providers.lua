@@ -2,7 +2,7 @@ local http = require("codecompanion_toolresults.adapters.http")
 local acp = require("codecompanion_toolresults.adapters.acp")
 
 local M = {}
-local providers = { http = http }
+local providers = { http = http, acp = acp }
 
 ---Select provider from CodeCompanion's adapter type.
 ---@param chat table CodeCompanion chat instance.

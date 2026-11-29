@@ -1,6 +1,6 @@
 local positions = require("codecompanion_toolresults.adapters.acp_positions")
 
-local M = { id = "acp" }
+local M = { id = "acp", can_clear_results = false }
 
 -- Per-chat ordering metadata only. Never retain ACP records or their payloads here.
 local observed_orders = setmetatable({}, { __mode = "k" })

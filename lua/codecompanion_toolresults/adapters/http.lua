@@ -1,7 +1,7 @@
 local messages = require("codecompanion_toolresults.adapters.messages")
 local positions = require("codecompanion_toolresults.adapters.positions")
 
-local M = { id = "http" }
+local M = { id = "http", can_clear_results = true }
 
 ---@param chat CodeCompanionToolresults.CodeCompanionChat CodeCompanion chat instance.
 ---@return CodeCompanionToolresults.ToolReference[]
