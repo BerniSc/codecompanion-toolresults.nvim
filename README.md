@@ -20,8 +20,10 @@ https://github.com/user-attachments/assets/44e57528-a82c-41dc-b91d-94be22062c73
 ## Compatibility and feedback
 
 This plugin is built and tested mainly around CodeCompanion v19 and v20, Neovim 0.12, and CodeCompanion's HTTP adapters.
-I have not verified how it behaves with other versions or workflows.
-If you try it with a different setup, I’d be glad to hear how it goes.
+Root-chat ACP calls and results can also be inspected.
+ACP subagent calls are not included, and the ACP integration has not been verified across CodeCompanion versions or live providers.
+I have not verified other versions or workflows.
+If you try it with a different setup, I would be glad to hear how it goes.
 A GitHub star is a helpful signal that others find the plugin useful.
 
 ## Installation
@@ -86,7 +88,11 @@ For a concise Neovim reference, see `:help codecompanion-toolresults`.
 
 ## Current scope
 
-The extension lets you inspect and navigate current tool results in a per-chat floating window. It reads CodeCompanion's current messages rather than keeping its own output history. Results changed or removed by context management are therefore changed or unavailable here too.
+The extension lets you inspect and navigate current tool results in a per-chat floating window.
+HTTP results come from CodeCompanion's current messages.
+Root-chat ACP calls and results come from CodeCompanion's ACP tool-call store.
+The extension does not keep its own output history.
+In HTTP chats, results changed or removed by context management are therefore changed or unavailable here too.
 
 Features:
 
@@ -96,7 +102,7 @@ Features:
 - Cursor-based lookup with `gT`, supporting exact (default), nearest, above, and below selection modes.
 - Optional mouse hover previews for available tool results.
 - Configurable cursor navigation with `gtn` and `gtp`.
-- Inheriting CodeCompanions floating-window dimensions and options.
+- Inheriting CodeCompanion's floating-window dimensions and options.
 - One reusable managed result float per chat.
 - Float-local result navigation, call/result view toggle, and close mappings.
 - Manual tool-result context curation, removing selected results from future local chat context.
@@ -105,6 +111,7 @@ Features:
 - Renderer registry with fallback rendering.
 - Tool-specific renderers for common file, search, command, diagnostic, and edit results.
 - Tool overview on `gO`, with outcome glyphs, grouping, folds, and `K` preview.
+- Root-chat ACP call and result inspection, including active-call overview rows and ACP-native content rendering.
 
 ## Usage
 
@@ -137,10 +144,10 @@ The preview closes when you leave the chat or enter Insert mode.
 
 ### Manually clear a tool result
 
-Press `r` in the result float to remove the selected result from future local chat context.
-The action requires confirmation and is available only when the current request and tool batch have finished.
+Press `r` in an HTTP result float to remove the selected result from future local chat context.
+ACP result floats do not offer clearing.
+The HTTP action requires confirmation and is available only when the current request and tool batch have finished.
 See [Clear a result](#clear-a-result) for reasons, cancellation, and limitations.
-
 
 For runtime issues, call `codecompanion.extensions.toolresults.dump()` from inside Neovim. It writes a focused, on-demand diagnostic snapshot to a unique temporary directory and returns the directory path. Each tracked chat gets separate `messages.json`, `references.json`, `tools.json`, `buffer-metadata.json`, and human-readable `buffer.txt` files. Message content may contain sensitive data; inspect the files before sharing them.
 
@@ -181,7 +188,6 @@ The optional winbar displays configured float-local mappings at the top of the r
 Keymap options set to `false` are not shown.
 Set `float.show_keymaps = false` to hide the winbar while keeping keymap behaviour unchanged.
 
-
 ## Tool overview
 
 The tool overview lists every tool call in the current chat in one window.
@@ -201,10 +207,13 @@ Each row shows the call number, an outcome glyph, the tool name, and a short arg
 | `!` | Failed | The first result line starts with `Failed `, `Failed:`, or `Error:`. |
 | `×` | Rejected | CodeCompanion reports that you rejected the call. |
 | `-` | Cancelled | CodeCompanion reports that the call was cancelled. |
-| `?` | Unavailable | No current result exists, for example while the call runs or after context management removed it. |
+| `~` | Active | The provider reports that the call is still running. |
+| `?` | Unavailable | No result is available, or the provider cannot classify the call. |
 
 Rejected and cancelled take precedence over the failed marker.
 The failed marker is a heuristic, so a successful result whose first line starts with the same text shows as failed.
+HTTP chats do not report active calls, so a pending HTTP result shows as unavailable.
+ACP chats map `pending` and `in_progress` to active, and missing or unknown status to unavailable.
 
 Press `<M-g>` to group the rows:
 
@@ -227,7 +236,7 @@ Collapsed groups stay collapsed when you reopen the overview in the same chat wi
 Closing the result float with `q` or `<Esc>` reopens the overview with the previous selection.
 `gT` in the result float returns to the chat line instead.
 
-The overview reads current messages when it opens.
+The overview reads the provider's current tool state when it opens.
 It does not update while open.
 If a result arrives or context management changes it, close the overview and reopen it with `gO`.
 
@@ -319,7 +328,6 @@ CodeCompanion's current session serialiser preserves only `_meta.tag`, so the pl
 Clearing cannot change past requests or guarantee removal from provider-managed context.
 No token-savings estimate is shown because per-message token metadata is heuristic, not an exact provider count.
 
-
 ## Behaviour after context management
 
 CodeCompanion may edit or compact older tool results. If a result is still present, `gT` displays its current content. If CodeCompanion has replaced or removed it, the extension reports that the result is unavailable.
@@ -331,17 +339,35 @@ The older API supports multiple edits per call and flexible matching; v20 suppor
 Both renderers show argument-derived patches, not CodeCompanion's full-file review diff.
 The `create_file` renderer shows proposed `content` as an added-file patch.
 
+## ACP chats
+
+Root-chat ACP tool calls use the same `gT`, `gtn`, `gtp`, and `gO` mappings as HTTP chats.
+The result float, overview, and mouse hover use the same display path for both providers.
+
+ACP chats differ from HTTP chats in these ways:
+
+- Results come from CodeCompanion's ACP tool-call store, not from the chat messages.
+- Changes to the ACP chat buffer refresh an open result float.
+- The overview remains a snapshot until you reopen it with `gO`.
+- The result float does not offer `r`, so ACP results cannot be cleared from the plugin.
+- ACP calls appear in the overview with the outcome mapping described in the tool overview section.
+- ACP calls do not expose chronology, so calls present on first observation are listed in sorted ID order.
+
+ACP subagent calls are not included.
+The ACP integration has not been verified across CodeCompanion versions or live providers.
 
 ## Architecture
 
-The result renderer is separate from float lifecycle. `lua/codecompanion_toolresults/renderers.lua` selects a tool-specific renderer or fallback renderer and returns buffer lines. `display.lua` remains responsible for result lookup handoff, float lifecycle, cursor placement, and float-local mappings.
+The result renderer is separate from float lifecycle.
+`lua/codecompanion_toolresults/renderers.lua` dispatches to the HTTP or ACP renderer modules under `renderers/` and returns buffer lines.
+`display.lua` remains responsible for result lookup handoff, float lifecycle, cursor placement, and float-local mappings.
 
 See [`docs/concept.md`](docs/concept.md) for detailed design, data flow, boundaries, and planned work.
 
 ## Compatibility
 
 The extension uses CodeCompanion's chat callbacks and message structure.
-It also uses the internal `codecompanion.utils.ui.create_float` helper to match CodeCompanion's floating-window behavior.
+It also uses the internal `codecompanion.utils.ui.create_float` helper to match CodeCompanion's floating-window behaviour.
 That dependency is isolated in `lua/codecompanion_toolresults/adapters/ui.lua`.
 
 CodeCompanion changes may require adapter updates.
@@ -374,7 +400,7 @@ make test_file FILE=tests/test_messages.lua
 ```
 
 Message adapter tests use both a more realistic CodeCompanion message-batch fixture and smaller atomic fixtures.
-The full fixture checks compatibility with real message structure; atomic fixtures keep individual behaviors easy to diagnose.
+The full fixture checks compatibility with real message structure; atomic fixtures keep individual behaviours easy to diagnose.
 
 ## Acknowledgements
 
@@ -385,4 +411,3 @@ This extension grew out of [CodeCompanion discussion #3360](https://github.com/o
 When reporting an issue, please include your CodeCompanion and Neovim versions and, where possible, a minimal reproduction.
 
 Feedback, compatibility reports, and ideas for useful result renderers are welcome.
-

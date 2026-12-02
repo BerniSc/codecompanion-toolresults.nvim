@@ -1,5 +1,8 @@
 local MiniTest = require("mini.test")
-local renderers = require("codecompanion_toolresults.renderers")
+local renderers = require("codecompanion_toolresults.renderers.http")
+local common = require("codecompanion_toolresults.renderers.common")
+local dispatcher = require("codecompanion_toolresults.renderers")
+local acp = require("codecompanion_toolresults.renderers.acp")
 local message_adapter = require("codecompanion_toolresults.adapters.messages")
 local fixtures = require("tests.fixtures.renderers._barrell")
 
@@ -280,6 +283,22 @@ T["tool call renderers"]["renders string and unavailable arguments as text"] = f
 end
 
 T["run_command"] = MiniTest.new_set()
+
+T["provider renderer dispatch"] = MiniTest.new_set()
+
+T["provider renderer dispatch"]["routes native ACP call data and reference to ACP renderer"] = function()
+  local reference = { call_id = "acp-call", name = "read", provider = "acp" }
+  local call = { toolCallId = "acp-call", title = "Read file", rawInput = { path = "README.md" } }
+  MiniTest.expect.equality(dispatcher.render_call({ id = "acp" }, reference, call, {}),
+    acp.render_call(reference, call, {}))
+end
+
+T["provider renderer dispatch"]["routes provider-aware results to ACP renderer"] = function()
+  local reference = { call_id = "acp-call", name = "read", provider = "acp" }
+  local result = { rawOutput = "latest ACP output" }
+  MiniTest.expect.equality(dispatcher.render({ id = "acp" }, reference, result, {}, {}),
+    acp.render(reference, result, {}))
+end
 T["run_command"]["renders command and removes duplicated prefix"] = function()
   MiniTest.expect.equality(
     renderers.render({ name = "run_command", command = "printf hi" }, { content = "`printf hi`\nhi" }, opts, context),
@@ -293,7 +312,7 @@ T["run_command"]["keeps raw content when language disabled"] = function()
 end
 
 T["run_command"]["grows fence around embedded backticks"] = function()
-  MiniTest.expect.equality(renderers._format_codeblock("a````b", "text"),
+  MiniTest.expect.equality(common.format_codeblock("a````b", "text"),
     "`````text\na````b\n`````")
 end
 

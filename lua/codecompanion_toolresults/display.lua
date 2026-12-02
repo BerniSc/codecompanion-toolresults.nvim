@@ -5,7 +5,7 @@ local renderers = require("codecompanion_toolresults.renderers")
 
 ---@param opts table Extension options.
 ---@return string? winbar Formatted winbar, or nil when disabled.
-local function build_winbar(opts, view)
+local function build_winbar(opts, view, can_clear_results)
   if not opts.float.show_keymaps then
     return nil
   end
@@ -18,7 +18,7 @@ local function build_winbar(opts, view)
   end
 
   add(opts.keymaps.float.toggle_view, view == "call" and "Result" or "Tool call")
-  if view == "result" then
+  if view == "result" and can_clear_results ~= false then
     add(opts.keymaps.float.clear_result, "Clear result")
   end
   add(opts.keymaps.float.next, "Next")
@@ -37,7 +37,7 @@ end
 ---@param opts table Extension options.
 ---@return boolean
 local function should_position_cursor(reference, lines, opts)
-  return reference.name == "run_command" and reference.command ~= nil
+  return reference.provider ~= "acp" and reference.name == "run_command" and reference.command ~= nil
     and opts.run_command_language ~= nil and opts.run_command_language ~= false
     and #lines > 0
 end
@@ -71,18 +71,19 @@ end
 
 ---@param chat_state CodeCompanionToolresults.ChatState Per-chat extension state.
 ---@param reference CodeCompanionToolresults.ToolReference Tool reference.
----@param view string Current view.
----@param lines string[] Rendered result lines.
+---@param view string Current float view.
+---@param lines string[] Rendered display lines.
 ---@param title string Float title.
 ---@param opts table Extension options.
 ---@param ui table UI adapter.
----@param return_to_overview? boolean Whether "q" returns to the originating overview.
+---@param return_to_overview? boolean Whether closing the float returns to the overview.
+---@param can_clear_results boolean Whether this provider supports clearing results.
 ---@return boolean updated Whether an existing float was updated.
-local function update_float(chat_state, reference, view, lines, title, opts, ui, return_to_overview)
+local function update_float(chat_state, reference, view, lines, title, opts, ui, return_to_overview, can_clear_results)
   local float = chat_state.float
   -- Return false when no managed float exists or its window/buffer was manually closed. The caller then closes stale
   -- state and recreates the managed float.
-  local winbar = build_winbar(opts, view)
+  local winbar = build_winbar(opts, view, can_clear_results)
   if not float or not ui.update_float(float.bufnr, float.winnr, lines, { title = title, winbar = winbar }) then
     return false
   end
@@ -141,7 +142,7 @@ end
 ---@param title string Float title.
 ---@param opts table Extension options.
 ---@param ui table UI adapter.
----@param adapter table Message adapter.
+---@param adapter table Provider adapter.
 ---@param reconcile fun(chat_state: CodeCompanionToolresults.ChatState) Reconcile current CodeCompanion messages.
 ---@param renderer_context table Display dependencies, including "open_overview" for overview returns.
 ---@param return_to_overview? boolean Whether "q" and "<Esc>" reopen the originating overview.
@@ -150,7 +151,7 @@ local function create_float(chat_state, reference, view, lines, title, opts, ui,
     ui.close_float(chat_state.float.bufnr, chat_state.float.winnr)
   end
 
-  local bufnr, winnr = ui.create_float(lines, { title = title, winbar = build_winbar(opts, view) })
+  local bufnr, winnr = ui.create_float(lines, { title = title, winbar = build_winbar(opts, view, adapter.can_clear_results) })
   local float = {
     bufnr = bufnr,
     winnr = winnr,
@@ -236,17 +237,17 @@ local function create_float(chat_state, reference, view, lines, title, opts, ui,
   end
 
   local mappings = {
-    { "n", opts.keymaps.float.toggle_view, toggle_view, "Toggle tool call/result" },
-    { "n", opts.keymaps.float.clear_result, clear_result, "Clear tool result from future local context" },
-    { "n", opts.keymaps.float.next, function() move(1) end, "Next tool result" },
-    { "n", opts.keymaps.float.previous, function() move(-1) end, "Previous tool result" },
-    { "n", opts.keymaps.float.close, dismiss, "Close tool result" },
-    { "n", opts.keymaps.float.escape, dismiss, "Close tool result" },
-    { "n", opts.keymaps.float.return_to_chat, function() M.return_to_chat(chat_state, float.call_id, reconcile, close) end, "Return to tool call" },
+    { mode = "n", key = opts.keymaps.float.toggle_view, action = toggle_view, desc = "Toggle tool call/result" },
+    { mode = "n", key = opts.keymaps.float.clear_result, action = clear_result, desc = "Clear tool result from future local context", enabled = adapter.can_clear_results ~= false },
+    { mode = "n", key = opts.keymaps.float.next, action = function() move(1) end, desc = "Next tool result" },
+    { mode = "n", key = opts.keymaps.float.previous, action = function() move(-1) end, desc = "Previous tool result" },
+    { mode = "n", key = opts.keymaps.float.close, action = dismiss, desc = "Close tool result" },
+    { mode = "n", key = opts.keymaps.float.escape, action = dismiss, desc = "Close tool result" },
+    { mode = "n", key = opts.keymaps.float.return_to_chat, action = function() M.return_to_chat(chat_state, float.call_id, reconcile, close) end, desc = "Return to tool call" },
   }
   for _, mapping in ipairs(mappings) do
-    if mapping[2] then
-      vim.keymap.set(mapping[1], mapping[2], mapping[3], { buffer = bufnr, silent = true, desc = mapping[4] })
+    if mapping.key and mapping.enabled ~= false then
+      vim.keymap.set(mapping.mode, mapping.key, mapping.action, { buffer = bufnr, silent = true, desc = mapping.desc })
     end
   end
 
@@ -261,7 +262,7 @@ end
 ---@param reference CodeCompanionToolresults.ToolReference Tool reference.
 ---@param index integer Reference index.
 ---@param opts table Extension options.
----@param adapter table Message adapter.
+---@param adapter table Provider adapter.
 ---@param ui table UI adapter.
 ---@param reconcile fun(chat_state: table) Reconcile current chat messages.
 ---@param renderer_context table Renderer and display dependencies.
@@ -273,30 +274,46 @@ function M.show(chat_state, reference, index, opts, adapter, ui, reconcile, rend
   local lines
   local title
   -- Resolve the current result once per display by call_id, so checkpoint/context-edit metadata refreshes with content.
-  local result = adapter.find_tool_result(chat_state.messages, reference.call_id)
+  local result = adapter.find_result(chat_state.chat, reference.call_id)
   if view == "call" then
-    local call = adapter.find_tool_call(chat_state.messages, reference.call_id)
+    local call = adapter.find_call(chat_state.chat, reference.call_id)
     if not call then
       vim.notify(string.format("Tool call unavailable: %s (%s)", reference.name or "?", tostring(reference.call_id or "?")), vim.log.levels.WARN)
       return false
     end
-    lines = renderers.render_call(call, opts)
-    title = build_title(result or { name = call.name }, index, #chat_state.references, view)
+    lines = renderers.render_call(adapter, reference, call, opts)
+    title = build_title(result or { name = call.name or call.title or call.kind }, index, #chat_state.references, view)
   else
+    if not result and reference.outcome == "active" then
+      local unavailable_title = build_title({ name = reference.name }, index, #chat_state.references, view)
+      local unavailable_lines = {
+        "Tool call is " .. tostring(reference.provider_status or "active") .. ". Result is not available yet.",
+      }
+      if chat_state.float and chat_state.float.call_id == reference.call_id then
+        update_float(chat_state, reference, view, unavailable_lines, unavailable_title, opts, ui,
+          return_to_overview, adapter.can_clear_results)
+      else
+        create_float(chat_state, reference, view, unavailable_lines, unavailable_title, opts, ui, adapter,
+          reconcile, renderer_context, return_to_overview)
+      end
+      chat_state.view = view
+      return true
+    end
     if not result then
       local unavailable_title = build_title({ name = reference.name }, index, #chat_state.references, view)
       local unavailable_lines = { "Tool result unavailable." }
       if chat_state.float and chat_state.float.call_id == reference.call_id then
-        update_float(chat_state, reference, view, unavailable_lines, unavailable_title, opts, ui, return_to_overview)
+        update_float(chat_state, reference, view, unavailable_lines, unavailable_title, opts, ui,
+          return_to_overview, adapter.can_clear_results)
       end
       vim.notify(string.format("Tool result unavailable: %s (%s)", reference.name or "?", tostring(reference.call_id or "?")), vim.log.levels.WARN)
       return false
     end
-    lines = renderers.render(reference, result, opts, renderer_context)
+    lines = renderers.render(adapter, reference, result, opts, renderer_context)
     title = build_title(result, index, #chat_state.references, view)
   end
 
-  if not update_float(chat_state, reference, view, lines, title, opts, ui, return_to_overview) then
+  if not update_float(chat_state, reference, view, lines, title, opts, ui, return_to_overview, adapter.can_clear_results) then
     create_float(chat_state, reference, view, lines, title, opts, ui, adapter, reconcile, renderer_context, return_to_overview)
   end
 

@@ -1,7 +1,6 @@
 local M = {}
 
-local adapter = require("codecompanion_toolresults.adapters.messages")
-local position_adapter = require("codecompanion_toolresults.adapters.positions")
+local providers = require("codecompanion_toolresults.adapters.providers")
 local diagnostics = require("codecompanion_toolresults.diagnostics")
 local ui = require("codecompanion_toolresults.adapters.ui")
 
@@ -13,6 +12,7 @@ local overview = require("codecompanion_toolresults.overview")
 local overview_model = require("codecompanion_toolresults.overview_model")
 local renderers = require("codecompanion_toolresults.renderers")
 local transient_preview = require("codecompanion_toolresults.transient_preview")
+local acp_observer = require("codecompanion_toolresults.acp_observer")
 
 ---@type table<integer, CodeCompanionToolresults.ChatState>
 local state_by_bufnr = {}
@@ -141,8 +141,8 @@ end
 ---@param chat_state CodeCompanionToolresults.ChatState Per-chat extension state.
 ---@return nil
 local function refresh_positions(chat_state)
-  local lines_by_call_id, position_diagnostics = position_adapter.find_tool_lines(
-    chat_state.bufnr, chat_state.references, chat_state.chat)
+  local lines_by_call_id, position_diagnostics = chat_state.provider.find_lines(
+    chat_state.chat, chat_state.bufnr, chat_state.references)
 
   for call_id, reference in pairs(chat_state.tools) do
     reference.line = lines_by_call_id[call_id]
@@ -166,7 +166,7 @@ end
 ---@param chat_state CodeCompanionToolresults.ChatState Per-chat extension state.
 ---@return nil
 local function reconcile_messages(chat_state)
-  local references = adapter.tool_references(chat_state.messages)
+  local references = chat_state.provider.list_references(chat_state.chat)
   local tools_by_call_id = {}
 
   for _, reference in ipairs(references) do
@@ -178,6 +178,23 @@ local function reconcile_messages(chat_state)
   chat_state.references = references
   chat_state.tools = tools_by_call_id
   refresh_positions(chat_state)
+end
+
+---Re-check the chat's adapter and switch provider-specific state if it changed.
+---Used by the adapter-change event and before selection actions as a fallback if that event was missed.
+---@param chat_state CodeCompanionToolresults.ChatState Per-chat extension state.
+local function refresh_for_selection(chat_state)
+  -- The selected provider is stable between adapter changes. This check does not refresh tool records itself.
+  if chat_state.refresh_provider then
+    chat_state.refresh_provider()
+  end
+  if chat_state.provider.id == "acp" then
+    -- ACP calls live outside chat.messages, so callbacks that reconcile HTTP results cannot discover new ACP calls.
+    reconcile_messages(chat_state)
+  else
+    -- HTTP references are maintained by callbacks; only their rendered positions may have changed.
+    refresh_positions(chat_state)
+  end
 end
 
 --- --------------------
@@ -265,22 +282,23 @@ end
 ---@param direction integer 1 for next, -1 for previous.
 ---@return nil
 local function navigate_tool_reference(chat_state, direction)
-  refresh_positions(chat_state)
+  refresh_for_selection(chat_state)
 
+  -- TODO Consider wrapping at either end and centering the cursor on the destination.
   -- 1-based line coordinate of cursor in current window
   local cursor_line = vim.api.nvim_win_get_cursor(0)[1]
   local scroll_target
 
-  -- TODO Maybe add wrapping? Also, consider - over the space of using it - whether we should CENTER on the cursor as well.
-  --
-  -- References are appended in message-order. This means if we want "next line after cursor" we need to exit on first match.
-  -- Maybe we could exit early as well for "backwards" search, but for now this is (with O(n)) each call efficient enough for me.
+  -- Choose the closest line in the requested direction. Provider order is not reliable for ACP because calls are stored in a map.
   for _, reference in ipairs(chat_state.references) do
-    if reference.line and ((direction > 0 and reference.line > cursor_line) or (direction < 0 and reference.line < cursor_line)) then
+    if reference.line and direction > 0 and reference.line > cursor_line
+      and (not scroll_target or reference.line < scroll_target.line)
+    then
       scroll_target = reference
-      if direction > 0 then
-        break
-      end
+    elseif reference.line and direction < 0 and reference.line < cursor_line
+      and (not scroll_target or reference.line > scroll_target.line)
+    then
+      scroll_target = reference
     end
   end
 
@@ -302,17 +320,19 @@ local open_overview
 ---@return CodeCompanionToolresults.RendererContext
 local function make_renderer_context(chat_state)
   return {
-    remove_run_command_prefix = adapter.remove_run_command_prefix,
-    normalize_result = adapter.normalize_result,
+    remove_run_command_prefix = chat_state.provider.remove_run_command_prefix,
+    normalize_result = chat_state.provider.normalize_result,
     find_tool_call = function(call_id)
-      return adapter.find_tool_call(chat_state.messages, call_id)
+      return chat_state.provider.find_call(chat_state.chat, call_id)
     end,
     open_overview = function(current_state)
       open_overview(current_state)
     end,
     clear_result = function(current_state, call_id, on_done)
       reconcile_messages(current_state)
-      redaction.start(current_state, call_id, adapter, nil, on_done)
+      if current_state.provider.prepare_tool_result_clear then
+        redaction.start(current_state, call_id, current_state.provider, nil, on_done)
+      end
     end,
   }
 end
@@ -336,7 +356,7 @@ local function refresh_managed_float(chat_state)
     return
   end
 
-  display.show(chat_state, chat_state.references[index], index, M._opts, adapter, ui, reconcile_messages,
+  display.show(chat_state, chat_state.references[index], index, M._opts, chat_state.provider, ui, reconcile_messages,
                make_renderer_context(chat_state), float.view, float.return_to_overview)
 end
 
@@ -348,7 +368,10 @@ local function display_tool_reference(chat_state, hovered_call_id)
   -- it is possible that the chat has changed since last "scan". For example a newline could have been added
   -- or a line deleted which moves the toolresults. We therefore should refresh the chatstate on tryin to
   -- display at a certain line to ensure there is in fact a toolcall there.
-  refresh_positions(chat_state)
+  -- ACP calls live outside chat.messages and have no per-tool callback. Re-read the provider on every explicit gT
+  -- action so calls created after attachment can be found even if no checkpoint or buffer event was observed.
+  -- For HTTP, preserve the existing callback-maintained references and only refresh their current positions.
+  refresh_for_selection(chat_state)
 
   -- TODO Think about maybe sorting/persisting state. Maybe bad for refreshes, but sorting and persisting could improve
   -- O(n) lookup time on average. We are most likely to lookup tools that are close the the end of the chat and order is
@@ -385,14 +408,14 @@ local function display_tool_reference(chat_state, hovered_call_id)
 
   assert(index, "toolreference lookup returned no index")
   -- Resolve and render the current result through the display module.
-  display.show(chat_state, reference, index, M._opts, adapter, ui, reconcile_messages, make_renderer_context(chat_state))
+  display.show(chat_state, reference, index, M._opts, chat_state.provider, ui, reconcile_messages, make_renderer_context(chat_state))
 end
 
 ---Show the hovered tool result in a transient preview without focusing it.
 ---@param chat_state CodeCompanionToolresults.ChatState Per-chat extension state.
 ---@param mouse CodeCompanionToolresults.MousePosition Mouse position from getmousepos().
 local function preview_tool_reference(chat_state, mouse)
-  refresh_positions(chat_state)
+  refresh_for_selection(chat_state)
   -- mouse.line is a 1-based buffer line number.
   local reference = position.find_reference_at_cursor(chat_state.references, mouse.line, "exact")
   if not reference then
@@ -401,14 +424,14 @@ local function preview_tool_reference(chat_state, mouse)
     return
   end
 
-  local result = adapter.find_tool_result(chat_state.messages, reference.call_id)
+  local result = chat_state.provider.find_result(chat_state.chat, reference.call_id)
   if not result then
     chat_state.hovered_call_id = nil
     hover.close(chat_state)
     return
   end
 
-  local lines = require("codecompanion_toolresults.renderers").render(reference, result, M._opts, make_renderer_context(chat_state))
+  local lines = renderers.render(chat_state.provider, reference, result, M._opts, make_renderer_context(chat_state))
   local keybind = M._opts.keymaps.chat.show
   chat_state.hovered_call_id = reference.call_id
   hover.show(chat_state, lines, mouse, M._opts.hover, reference.name, keybind, function()
@@ -445,7 +468,7 @@ end
 ---@param chat_state CodeCompanionToolresults.ChatState Per-chat extension state.
 ---@param call_id string Stable tool call identifier.
 local function inspect_call(chat_state, call_id)
-  reconcile_messages(chat_state)
+  refresh_for_selection(chat_state)
   local reference, index
   for reference_index, candidate in ipairs(chat_state.references) do
     if candidate.call_id == call_id then
@@ -458,7 +481,7 @@ local function inspect_call(chat_state, call_id)
     return
   end
 
-  display.show(chat_state, reference, index, M._opts, adapter, ui, reconcile_messages,
+  display.show(chat_state, reference, index, M._opts, chat_state.provider, ui, reconcile_messages,
                make_renderer_context(chat_state), nil, true)
 end
 
@@ -471,13 +494,13 @@ local function preview_call(chat_state, call_id, anchor)
   reconcile_messages(chat_state)
 
   local reference = chat_state.tools[call_id]
-  local result = adapter.find_tool_result(chat_state.messages, call_id)
+  local result = chat_state.provider.find_result(chat_state.chat, call_id)
   if not reference or not result then
     vim.notify("Tool result unavailable: no result for this call in the current chat.", vim.log.levels.WARN)
     return
   end
 
-  local lines = renderers.render(reference, result, M._opts, make_renderer_context(chat_state))
+  local lines = renderers.render(chat_state.provider, reference, result, M._opts, make_renderer_context(chat_state))
   chat_state.overview_preview = transient_preview.open(lines, anchor, {
     max_lines = M._opts.hover.max_lines,
     max_width = M._opts.hover.max_width,
@@ -496,13 +519,13 @@ end
 ---@param chat_state CodeCompanionToolresults.ChatState Per-chat extension state.
 open_overview = function(chat_state)
   close_overview(chat_state)
-  -- Fall back to the last messages seen by the callbacks if the chat has none, so reconcile never receives nil.
-  chat_state.messages = chat_state.chat.messages or chat_state.messages
+  refresh_for_selection(chat_state)
+  -- Re-read provider-owned live state; callbacks are refresh signals, not the source of truth.
   reconcile_messages(chat_state)
   chat_state.overview_state = chat_state.overview_state or {}
 
   chat_state.overview = overview.open({
-    items = adapter.overview_items(chat_state.messages, overview_model.summary),
+    items = chat_state.provider.overview_items(chat_state.chat, overview_model.summary),
     state = chat_state.overview_state,
     ui = ui,
     keymaps = M._opts.keymaps.overview,
@@ -544,12 +567,19 @@ local function attach_to_chat(chat, bufnr)
     return
   end
 
+  local provider, provider_error = providers.for_chat(chat)
+  if not provider then
+    notify(provider_error .. "; tool result tracking skipped", vim.log.levels.WARN)
+    return
+  end
+
   ---@type CodeCompanionToolresults.ChatState
   local chat_state = {
     bufnr = bufnr,
     chat = chat,
+    provider = provider,
+    refresh_provider = nil,
     references = {},
-    messages = chat.messages or {},
     tools = {},
     float = nil,
     hover_preview = nil,
@@ -571,13 +601,70 @@ local function attach_to_chat(chat, bufnr)
     end)
   end
 
+  local cleanup_acp_buffer_observer
+  local adapter_augroup
+  -- ACP records are updated outside chat.messages and have no per-call callback here.
+  -- Use buffer edits only as a signal to re-read the selected provider's live state.
+  local function observe_acp_buffer()
+    if cleanup_acp_buffer_observer then
+      cleanup_acp_buffer_observer()
+      cleanup_acp_buffer_observer = nil
+    end
+    if chat_state.provider.id ~= "acp" then
+      return
+    end
+
+    cleanup_acp_buffer_observer = acp_observer.attach(bufnr, function()
+      if state_by_bufnr[bufnr] ~= chat_state then
+        return
+      end
+      -- ACP updates its authoritative store before writing/updating the marked summary line.
+      reconcile_messages(chat_state)
+      refresh_managed_float(chat_state)
+      dump_buffer(chat_state)
+    end)
+    if not cleanup_acp_buffer_observer then
+      notify("could not observe ACP chat buffer changes", vim.log.levels.WARN)
+    end
+  end
+  observe_acp_buffer()
   -- Reconcile immediately. Chats may be restored or attached after messages exist.
   reconcile_messages(chat_state)
 
-  -- Record lightweight observation metadata before tool output enters the chat.
-  -- This however does not include the toolresult yet, we get this via "on_checkpoint"
-  chat:add_callback("on_tool_output", function(current_chat)
-    chat_state.messages = current_chat.messages
+  local function refresh_provider_if_changed()
+    -- Resolve the adapter from the live chat; the adapter-change event may also be missed before attachment.
+    local current_provider, error_message = providers.for_chat(chat_state.chat)
+    if not current_provider then
+      notify(error_message .. "; tool result tracking skipped", vim.log.levels.WARN)
+      return
+    end
+    if current_provider.id == chat_state.provider.id then
+      return
+    end
+
+    -- A chat can change adapters before it has tool state. Do not carry references or UI
+    -- from the previous provider across that boundary, even if call IDs happen to match.
+    if cleanup_acp_buffer_observer then
+      cleanup_acp_buffer_observer()
+      cleanup_acp_buffer_observer = nil
+    end
+    close_overview(chat_state)
+    if chat_state.float then
+      ui.close_float(chat_state.float.bufnr, chat_state.float.winnr)
+      chat_state.float = nil
+    end
+    hover.close(chat_state)
+    chat_state.hovered_call_id = nil
+    chat_state.provider = current_provider
+    chat_state.references = {}
+    chat_state.tools = {}
+    reconcile_messages(chat_state)
+    observe_acp_buffer()
+  end
+  chat_state.refresh_provider = refresh_provider_if_changed
+
+  -- Observe tool output so scheduled reconciliation can see its result after insertion.
+  chat:add_callback("on_tool_output", function()
 
     -- on_tool_output runs before CodeCompanion inserts the result of the call. Schedule reconciliation 
     -- so partial results become visible before the full batch finishes and triggers on_checkpoint.
@@ -607,9 +694,7 @@ local function attach_to_chat(chat, bufnr)
         return
       end
       -- CodeCompanion runs context management after checkpoint callbacks return.
-      -- Read messages then, so an open float sees any in-place edits and updated estimates.
-      -- Same fallback as open_overview: keep the last known messages if the chat has none.
-      chat_state.messages = chat.messages or chat_state.messages
+      -- Reconciliation reads the provider's live source state on every pass.
       reconcile_messages(chat_state)
       refresh_managed_float(chat_state)
       dump_buffer(chat_state)
@@ -623,6 +708,14 @@ local function attach_to_chat(chat, bufnr)
   -- The callback closes over this chat's state object. This is intentional: the registry entry could
   -- be replaced or removed before the callback runs.
   chat:add_callback("on_closed", function()
+    if adapter_augroup then
+      pcall(vim.api.nvim_del_augroup_by_id, adapter_augroup)
+      adapter_augroup = nil
+    end
+    if cleanup_acp_buffer_observer then
+      cleanup_acp_buffer_observer()
+      cleanup_acp_buffer_observer = nil
+    end
     if cleanup_hover then
       cleanup_hover()
     end
@@ -634,6 +727,19 @@ local function attach_to_chat(chat, bufnr)
     state_by_bufnr[bufnr] = nil
     notify(string.format("chat closed: bufnr=%d", bufnr))
   end)
+
+  -- CodeCompanion may change a chat's adapter after creation; keep provider selection aligned with it.
+  adapter_augroup = vim.api.nvim_create_augroup("CodeCompanionToolresultsAdapter:" .. bufnr, { clear = true })
+  vim.api.nvim_create_autocmd("User", {
+    pattern = "CodeCompanionChatAdapter",
+    group = adapter_augroup,
+    callback = function(event)
+      if event.data and event.data.bufnr == bufnr and state_by_bufnr[bufnr] == chat_state then
+        refresh_provider_if_changed()
+      end
+    end,
+    desc = "Update toolresults provider when CodeCompanion changes chat adapter",
+  })
 
   notify(string.format("chat attached: bufnr=%d", bufnr))
 end
