@@ -6,8 +6,9 @@ inspect current results in a managed floating window. It reads CodeCompanion's
 current messages and does not keep a separate copy of tool output.
 
 This plugin is built and tested mainly around CodeCompanion v19 and v20, Neovim 0.12,
-and CodeCompanion's HTTP adapters. Behaviour with other versions and workflows
-has not been verified.
+and CodeCompanion's HTTP adapters. Root-chat ACP calls and results can also be
+inspected; see |codecompanion-toolresults-acp|. Behaviour with other versions and
+workflows has not been verified.
 
 =============================================================================
 SETUP                                             *codecompanion-toolresults-setup*
@@ -50,6 +51,7 @@ Default mappings:
     <S-Tab>     Show the previous result.
     K           Toggle between the tool call and its result.
     r           Clear the selected result from future local chat context.
+                HTTP chats only.
     gT          Close the float and return to the tool-call line.
     q, <Esc>    Close the float.
 
@@ -65,7 +67,7 @@ not discard the selected view for that chat. Closing the chat discards it.
 
 The optional mouse preview is disabled by default. Enable `hover.enabled` and
 set Neovim's global `vim.o.mousemoveevent = true` to use it. This plugin does
-not change that global option.
+not change that global option. The preview works for HTTP and ACP chats.
 
 =============================================================================
 TOOL OVERVIEW                                    *codecompanion-toolresults-overview*
@@ -83,14 +85,10 @@ Outcome glyphs ~
         "Error:". This is a heuristic.
     ×   Rejected. CodeCompanion reports that the call was rejected.
     -   Cancelled. CodeCompanion reports that the call was cancelled.
-    ~   Active. The provider reports that the call is still running.
-    ?   Unavailable. No result is available or the provider cannot classify
-        the call. HTTP shows pending results this way; the unintegrated ACP
-        adapter maps missing or unknown state this way.
-
-The overview model supports active calls, but the currently supported HTTP
-provider does not report this outcome. The unintegrated ACP adapter maps
-"pending" and "in_progress" to active, but ACP chats are not yet supported.
+    ~   Active. The provider reports that the call is still running. ACP only:
+        HTTP chats do not report active calls.
+    ?   Unavailable. No result is available, or the provider cannot classify the
+        call. HTTP shows pending results this way.
 
 Rejected and cancelled take precedence over the failed marker.
 
@@ -110,10 +108,10 @@ overview in the same chat with the same grouping.
 Closing the result float with `q` or `<Esc>` reopens the overview with the
 previous selection. `gT` in the float returns to the chat line instead.
 
-The overview reads current messages when it opens and does not update while
-open. Close it and reopen with `gO` after a result arrives or context management
-changes it. The overview stores no tool output. Closing the chat discards its
-selection, grouping, and fold state.
+The overview reads the provider's current tool state when it opens. It does not
+update while open. Close it and reopen with `gO` after a result arrives or
+context management changes it. The overview stores no tool output. Closing the
+chat discards its selection, grouping, and fold state.
 
 For `run_command`, the summary is the command, flattened to one line and cut to
 54 characters. For other tools, it is the first of `filepath`, `path`, `query`,
@@ -156,6 +154,32 @@ Known limitations ~
 - The failed marker is a heuristic.
 - From index 100, the outcome glyph highlight can shift off the glyph.
 - Agent-turn grouping is not available.
+
+=============================================================================
+ACP CHATS                                          *codecompanion-toolresults-acp*
+
+Root-chat ACP tool calls and results can be inspected with the same mappings as
+HTTP chats. The result float, overview, and mouse hover use the same display path
+for both providers.
+
+ACP chats differ from HTTP chats in these ways:
+
+- Results come from CodeCompanion's ACP tool-call store, not from chat messages.
+- Changes to the ACP chat buffer refresh an open result float.
+- The overview remains a snapshot until you reopen it with `gO`.
+- The result float does not offer `r`, so ACP results cannot be cleared here.
+- `pending` and `in_progress` show as active. `completed` and `failed` show as
+  completed and failed. Missing or unknown status shows as unavailable.
+  Rejected and cancelled outcomes are not inferred from ACP records.
+- Calls present when the chat is first observed are listed in sorted ID order,
+  because ACP does not expose chronology. Later calls are appended in the order
+  they are observed.
+
+Limitations:
+
+- ACP subagent calls are not included.
+- The ACP integration has not been verified across CodeCompanion versions or
+  live providers.
 
 =============================================================================
 OPTIONS                                           *codecompanion-toolresults-options*
@@ -226,7 +250,7 @@ messages. If context management changes or removes a result, the float shows
 its current content or reports that it is unavailable. The plugin does not
 preserve removed output.
 
-Press `r` in the result float to remove the selected result from future local
+Press `r` in an HTTP result float to remove the selected result from future local
 chat context. This requires confirmation and is available only after the
 current request and tool batch finish. The action is irreversible in this
 plugin: it replaces the selected tool message's content, and the original
@@ -234,7 +258,7 @@ output is not retained for undo. It does not redact copies in other messages,
 change past requests, or guarantee removal from provider-managed context.
 The session-restore behaviour of the cleared-state marker has not been
 integration-tested, so the clear action may be offered again after restoring a
-session.
+session. ACP result floats do not offer clearing.
 
 =============================================================================
 DIAGNOSTICS                                       *codecompanion-toolresults-diagnostics*
@@ -245,9 +269,13 @@ For runtime issues, call the diagnostic dump from inside Neovim:
   print(require("codecompanion").extensions.toolresults.dump())
 <
 
-The function writes diagnostic files to a unique temporary directory and
-returns its path. The files include message content, which may be sensitive.
-Inspect them before sharing.
+The function writes a focused, on-demand snapshot to a unique temporary
+directory and returns its path. Each tracked chat gets separate `messages.json`,
+`references.json`, `tools.json`, `buffer-metadata.json`, and human-readable
+`buffer.txt` files. The dump does not require `debug` or `debug_buffer`.
+
+The files include message content, which may be sensitive. Inspect them before
+sharing.
 
 Report issues with your CodeCompanion and Neovim versions and, where possible,
 a minimal reproduction.
